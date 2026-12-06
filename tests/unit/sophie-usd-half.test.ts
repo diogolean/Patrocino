@@ -442,4 +442,135 @@ describe("sophie-bennet USD prices", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  it("continues when packs, a term plan, and post USD columns are absent", async () => {
+    const user = await database.user.create({
+      data: {
+        email: `absent-${suffix}@patrocino.test`,
+        passwordHash: "test-only",
+        role: "CREATOR",
+        profile: { create: { name: "Sophie Absent", username: `absent${suffix}` } },
+        creator: {
+          create: {
+            status: "ACTIVE",
+            category: "Lifestyle",
+            defaultVideoPriceCents: 4900,
+            defaultVideoPriceCentsUsd: 1900,
+            guestVideoPriceCents: 5900,
+            guestVideoPriceCentsUsd: 2400,
+          },
+        },
+      },
+      include: { creator: true, profile: true },
+    });
+    userIds.push(user.id);
+    const creatorId = user.creator!.id;
+    creatorIds.push(creatorId);
+    const bare = await database.user.create({
+      data: {
+        email: `bare-${suffix}@patrocino.test`,
+        passwordHash: "test-only",
+        role: "CREATOR",
+        profile: { create: { name: "Sophie Bare", username: `bare${suffix}` } },
+        creator: {
+          create: {
+            status: "ACTIVE",
+            category: "Lifestyle",
+            defaultVideoPriceCents: 4900,
+            defaultVideoPriceCentsUsd: 1900,
+            guestVideoPriceCents: 5900,
+            guestVideoPriceCentsUsd: 2400,
+          },
+        },
+      },
+      include: { creator: true, profile: true },
+    });
+    userIds.push(bare.id);
+    creatorIds.push(bare.creator!.id);
+    for (const months of [1, 3, 6] as const) {
+      await database.plan.create({
+        data: {
+          creatorId,
+          name: months === 1 ? "Mensal" : `${months} meses`,
+          description: "Plano",
+          priceCents: brlBase * months,
+          priceCentsUsd: 800 * months,
+          durationMonths: months,
+          discountPercent: discounts[months],
+          active: true,
+        },
+      });
+      await database.plan.create({
+        data: {
+          creatorId: bare.creator!.id,
+          name: months === 1 ? "Mensal" : `${months} meses`,
+          description: "Plano",
+          priceCents: brlBase * months,
+          priceCentsUsd: 800 * months,
+          durationMonths: months,
+          discountPercent: discounts[months],
+          active: true,
+        },
+      });
+    }
+    const post = await database.post.create({
+      data: {
+        creatorId,
+        caption: "No USD columns",
+        visibility: "PPV",
+        priceCents: 4900,
+        guestPriceCents: 5900,
+        publishedAt: new Date(),
+        media: { create: { kind: "VIDEO", storageKey: `test/absent-${suffix}.mp4`, mimeType: "video/mp4" } },
+      },
+    });
+    const fan = await createFan("absent-fan");
+    const directory = await mkdtemp(path.join(tmpdir(), "sophie-usd-absent-"));
+
+    const preview = await runSophieUsdHalf(database, { username: user.profile!.username, apply: false });
+    expect(preview.notes).toEqual(expect.arrayContaining([
+      "no packs; nothing to change",
+      "no 12-month plan; nothing to change",
+      "no paid posts with their own USD prices; charges follow creator defaults",
+    ]));
+    expect(preview.changes.some((change) => change.entity === "pack" || change.durationMonths === 12 || change.id === post.id)).toBe(false);
+    expect(preview.changes).toEqual(expect.arrayContaining([
+      expect.objectContaining({ entity: "plan", durationMonths: 1, from: 800, to: 400 }),
+      expect.objectContaining({ entity: "plan", durationMonths: 3, from: 2400, to: 1200, derivedChargeFrom: 2160, derivedChargeTo: 1080 }),
+      expect.objectContaining({ entity: "creator", field: "defaultVideoPriceCentsUsd", from: 1900, to: 950 }),
+    ]));
+
+    const barePreview = await runSophieUsdHalf(database, { username: bare.profile!.username, apply: false });
+    expect(barePreview.notes).toEqual(expect.arrayContaining(["no packs; nothing to change", "no paid posts; nothing to change", "no 12-month plan; nothing to change"]));
+
+    try {
+      await runSophieUsdHalf(database, { username: user.profile!.username, apply: true, snapshotPath: path.join(directory, "snapshot.json") });
+      const plans = await database.plan.findMany({ where: { creatorId }, orderBy: { durationMonths: "asc" } });
+      expect(plans.map((plan) => plan.durationMonths)).toEqual([1, 3, 6]);
+      expect(plans.map((plan) => plan.priceCentsUsd)).toEqual([400, 1200, 2400]);
+      expect(plans.map((plan) => plan.priceCents)).toEqual([3900, 11700, 23400]);
+      const stored = await database.post.findUniqueOrThrow({ where: { id: post.id } });
+      expect(stored.priceCentsUsd).toBeNull();
+      expect(stored.guestPriceCentsUsd).toBeNull();
+      expect(stored.priceCents).toBe(4900);
+      expect(await database.contentPack.count({ where: { creatorId } })).toBe(0);
+      const priced = await quoteCharge({ id: fan.id }, { creatorId, purpose: "post", subjectId: post.id }, "USD");
+      expect(priced.subscriberCents).toBe(950);
+      expect(priced.amountCents).toBe(1200);
+      const brl = await quoteCharge({ id: fan.id }, { creatorId, purpose: "subscription", subjectId: "monthly" }, "BRL");
+      expect(brl.amountCents).toBe(3900);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects a pack whose USD price is neither 4900 nor 2450", async () => {
+    const sophie = await createCatalog({ label: "badpack", multiMonth: "derived" });
+    await database.contentPack.update({ where: { id: sophie.packId }, data: { priceCentsUsd: 3300 } });
+    const before = await database.plan.findUniqueOrThrow({ where: { id: sophie.plans[0]!.id } });
+    await expect(runSophieUsdHalf(database, { username: sophie.username, apply: true })).rejects.toThrow(/3300/);
+    expect((await database.plan.findUniqueOrThrow({ where: { id: sophie.plans[0]!.id } })).priceCentsUsd).toBe(800);
+    expect((await database.plan.findUniqueOrThrow({ where: { id: sophie.plans[0]!.id } })).updatedAt).toEqual(before.updatedAt);
+    expect((await database.contentPack.findUniqueOrThrow({ where: { id: sophie.packId } })).priceCentsUsd).toBe(3300);
+  });
 });

@@ -10,8 +10,10 @@ import { PrismaClient } from "../packages/db/src/index";
  * Dry-run is the default. Nothing is written until --apply. --apply updates
  * one transaction, writes a JSON snapshot of the previous USD values first,
  * and can be undone with --rollback. Targets are absolute cents. A second
- * --apply sees the new amounts and does not halve them again. Any USD amount
- * that is neither the previous price nor the target aborts the run.
+ * --apply sees the new amounts and does not halve them again. A stored USD
+ * amount that is neither the previous price nor the target aborts the run.
+ * A missing pack, term plan, or paid-post USD column is a note. The rows
+ * that do exist are still updated.
  *
  * Multi-month checkout charges are usually derived. Admin catalog saves store
  * priceCentsUsd = monthly USD cents × months and a separate discountPercent
@@ -24,8 +26,8 @@ import { PrismaClient } from "../packages/db/src/index";
  *
  * PPV USD amounts live on creator.defaultVideoPriceCentsUsd /
  * guestVideoPriceCentsUsd and, when set, on each paid post. Empty post USD
- * columns inherit the creator defaults (ppvQuote). Pack USD lives on
- * contentPack.priceCentsUsd.
+ * columns inherit the creator defaults (ppvQuote) and are not an error.
+ * Pack USD lives on contentPack.priceCentsUsd. Zero pack rows is not an error.
  *
  * Stripe PaymentIntent amount and Checkout price unit_amount are the cents
  * quoteCharge reads from these columns (apps/api payments.module.ts,
@@ -251,19 +253,14 @@ function planUpdates(creator: CreatorRow) {
   const kinds = new Set<"derived" | "stored">();
 
   for (const plan of creator.plans) {
+    if (plan.priceCentsUsd <= 0) {
+      notes.push(`plan ${plan.id} (${plan.durationMonths} months) has no USD price and was left unchanged`);
+      continue;
+    }
     if (!isTerm(plan.durationMonths)) {
-      if (!plan.active && plan.priceCentsUsd === 0) {
-        notes.push(`inactive plan ${plan.id} (${plan.durationMonths} months) has no USD price and was left unchanged`);
-        continue;
-      }
       throw new SophieUsdHalfError(
         `plan ${plan.id} durationMonths=${plan.durationMonths} priceCentsUsd=${plan.priceCentsUsd} is outside the 1/3/6/12 month catalog`,
       );
-    }
-    if (plan.priceCentsUsd <= 0) {
-      if (plan.active) throw new SophieUsdHalfError(`active plan ${plan.id} (${plan.durationMonths} months) has no USD price`);
-      notes.push(`inactive plan ${plan.id} (${plan.durationMonths} months) has no USD price and was left unchanged`);
-      continue;
     }
     const kind = classifyPlan(plan);
     if (plan.durationMonths !== 1) kinds.add(kind);
@@ -295,10 +292,10 @@ function planUpdates(creator: CreatorRow) {
   }
 
   for (const months of TERMS) {
-    const priced = creator.plans.some((plan) => plan.durationMonths === months && plan.priceCentsUsd > 0);
-    if (!priced) throw new SophieUsdHalfError(`missing a ${months}-month plan with a USD price`);
+    const present = creator.plans.some((plan) => plan.durationMonths === months && plan.priceCentsUsd > 0);
+    if (!present) notes.push(`no ${months}-month plan; nothing to change`);
   }
-  if (kinds.size !== 1) {
+  if (kinds.size > 1) {
     throw new SophieUsdHalfError("multi-month plans mix derived bases and stored charges");
   }
   const multiMonth = kinds.values().next().value ?? "derived";
@@ -334,6 +331,10 @@ function planUpdates(creator: CreatorRow) {
   }
 
   const livePaid = creator.posts.filter((post) => post.deletedAt == null && PAID_VISIBILITY.has(post.visibility));
+  if (livePaid.length === 0) notes.push("no paid posts; nothing to change");
+  else if (!livePaid.some((post) => (post.priceCentsUsd ?? 0) > 0 || (post.guestPriceCentsUsd ?? 0) > 0)) {
+    notes.push("no paid posts with their own USD prices; charges follow creator defaults");
+  }
   for (const post of livePaid) {
     const subscriber = storedUsd(post.priceCentsUsd, `post ${post.id} priceCentsUsd`);
     const guest = storedUsd(post.guestPriceCentsUsd, `post ${post.id} guestPriceCentsUsd`);
@@ -352,7 +353,7 @@ function planUpdates(creator: CreatorRow) {
     if (beforeSub !== VIDEO_USD.old && beforeSub !== VIDEO_USD.new) {
       throw new SophieUsdHalfError(`post ${post.id} USD subscriber charge is ${beforeSub} cents, expected ${VIDEO_USD.old} or ${VIDEO_USD.new}`);
     }
-    if (beforeGuest !== GUEST_USD.old && beforeGuest !== GUEST_USD.new) {
+    if ((guest != null || guestDefault != null) && beforeGuest !== GUEST_USD.old && beforeGuest !== GUEST_USD.new) {
       throw new SophieUsdHalfError(`post ${post.id} USD guest charge is ${beforeGuest} cents, expected ${GUEST_USD.old} or ${GUEST_USD.new}`);
     }
     if (subscriber === VIDEO_USD.old) {
@@ -371,10 +372,11 @@ function planUpdates(creator: CreatorRow) {
     if (!nextPost) throw new SophieUsdHalfError(`post ${post.id} disappeared while planning`);
     const afterSub = quoteUsd(nextPost, preview, true).subscriberCents;
     const afterGuest = quoteUsd(nextPost, preview, false).amountCents;
-    if (afterSub !== VIDEO_USD.new || afterGuest !== GUEST_USD.new) {
-      throw new SophieUsdHalfError(
-        `post ${post.id} would charge subscriber ${afterSub} and guest ${afterGuest}, expected ${VIDEO_USD.new} and ${GUEST_USD.new}`,
-      );
+    if (afterSub !== VIDEO_USD.new) {
+      throw new SophieUsdHalfError(`post ${post.id} would charge subscriber ${afterSub}, expected ${VIDEO_USD.new}`);
+    }
+    if ((storedUsd(post.guestPriceCentsUsd, `post ${post.id} guestPriceCentsUsd`) != null || guestDefault != null) && afterGuest !== GUEST_USD.new) {
+      throw new SophieUsdHalfError(`post ${post.id} would charge guest ${afterGuest}, expected ${GUEST_USD.new}`);
     }
     const columnSub = changes.some((change) => change.entity === "post" && change.id === post.id && change.field === "priceCentsUsd");
     const columnGuest = changes.some((change) => change.entity === "post" && change.id === post.id && change.field === "guestPriceCentsUsd");
@@ -394,7 +396,9 @@ function planUpdates(creator: CreatorRow) {
     notes.push(`${deletedOld.length} deleted paid post(s) still have the previous USD price and were left unchanged`);
   }
 
-  let recognizedPacks = 0;
+  if (creator.contentPacks.length === 0) {
+    notes.push("no packs; nothing to change");
+  }
   for (const pack of creator.contentPacks) {
     if (pack.priceCentsUsd === 0 && !pack.active) {
       notes.push(`inactive pack ${pack.id} has no USD price and was left unchanged`);
@@ -403,12 +407,10 @@ function planUpdates(creator: CreatorRow) {
     if (pack.priceCentsUsd !== PACK_USD.old && pack.priceCentsUsd !== PACK_USD.new) {
       throw new SophieUsdHalfError(`pack ${pack.id} priceCentsUsd is ${pack.priceCentsUsd}, expected ${PACK_USD.old} or ${PACK_USD.new}`);
     }
-    recognizedPacks += 1;
     if (pack.priceCentsUsd === PACK_USD.old) {
       changes.push({ entity: "pack", id: pack.id, field: "priceCentsUsd", from: PACK_USD.old, to: PACK_USD.new });
     }
   }
-  if (recognizedPacks === 0) throw new SophieUsdHalfError(`no pack with USD price ${PACK_USD.old} or ${PACK_USD.new}`);
 
   const now = new Date();
   for (const promotion of creator.promotions) {
